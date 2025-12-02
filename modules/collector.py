@@ -5,12 +5,14 @@ Ongoing collection job that curates GitHub data and publishes to BigQuery
 import logging
 from typing import List, Dict, Any, Optional
 from datetime import datetime, timezone, timedelta
+from pathlib import Path
 from google.cloud import bigquery
 from google.cloud.exceptions import NotFound
 
 from config import Config
 from utils.github_client import GitHubClient
 from utils.storage import GCSStorage
+from utils.checkpoint import CheckpointManager
 from modules.fetcher import GitHubFetcher, PullRequestData
 from modules.schema import BigQuerySchema
 
@@ -34,8 +36,11 @@ class GitHubCollector:
         )
         self.bq_client = bigquery.Client(project=config.bigquery_project_id)
         
-        # Initialize GCS storage if persistence is enabled
-        if config.persist_to_gcs:
+        # Initialize checkpoint manager (local files)
+        self.checkpoint_mgr = CheckpointManager()
+        
+        # Initialize GCS storage if persistence is enabled (but not for dry runs)
+        if config.persist_to_gcs and not config.dry_run:
             self.storage = GCSStorage(
                 config.gcs_bucket_name,
                 config.bigquery_project_id
@@ -55,12 +60,21 @@ class GitHubCollector:
         ingestion_timestamp = datetime.now(timezone.utc)
         
         for pr in pr_data_list:
+            # Compute proper PR state (open/merged/closed)
+            if pr.is_merged:
+                pr_state = "merged"
+            elif pr.state == "closed":
+                pr_state = "closed"
+            else:
+                pr_state = "open"
+            
             row = {
                 "pr_number": pr.pr_number,
                 "repository": pr.repository,
                 "organization": pr.organization,
                 "title": pr.title,
-                "state": pr.state,
+                "state": pr.state,  # GitHub API state (open/closed)
+                "pr_state": pr_state,  # Computed state (open/merged/closed)
                 "author": pr.author,
                 "author_type": pr.author_type,
                 "created_at": pr.created_at.isoformat(),
@@ -134,7 +148,7 @@ class GitHubCollector:
         
         for pr in pr_data_list:
             for review in pr.reviews:
-                user = review.get('user', {})
+                user = review.get('user') or {}  # Handle None for deleted users
                 submitted_at = review.get('submitted_at')
                 if submitted_at:
                     submitted_at = datetime.fromisoformat(submitted_at.replace('Z', '+00:00')).isoformat()
@@ -144,8 +158,8 @@ class GitHubCollector:
                     "pr_number": pr.pr_number,
                     "repository": pr.repository,
                     "organization": pr.organization,
-                    "reviewer": user.get('login', 'unknown'),
-                    "reviewer_type": user.get('type', 'User'),
+                    "reviewer": user.get('login', 'deleted-user') if user else 'deleted-user',
+                    "reviewer_type": user.get('type', 'User') if user else 'User',
                     "state": review.get('state', 'unknown'),
                     "body": review.get('body'),
                     "submitted_at": submitted_at,
@@ -164,7 +178,7 @@ class GitHubCollector:
         
         for pr in pr_data_list:
             for comment in pr.review_comments:
-                user = comment.get('user', {})
+                user = comment.get('user') or {}  # Handle None for deleted users
                 created_at = datetime.fromisoformat(comment['created_at'].replace('Z', '+00:00')).isoformat()
                 updated_at = datetime.fromisoformat(comment['updated_at'].replace('Z', '+00:00')).isoformat()
                 
@@ -173,8 +187,8 @@ class GitHubCollector:
                     "pr_number": pr.pr_number,
                     "repository": pr.repository,
                     "organization": pr.organization,
-                    "author": user.get('login', 'unknown'),
-                    "author_type": user.get('type', 'User'),
+                    "author": user.get('login', 'deleted-user') if user else 'deleted-user',
+                    "author_type": user.get('type', 'User') if user else 'User',
                     "body": comment.get('body'),
                     "created_at": created_at,
                     "updated_at": updated_at,
@@ -195,7 +209,7 @@ class GitHubCollector:
         
         for pr in pr_data_list:
             for comment in pr.issue_comments:
-                user = comment.get('user', {})
+                user = comment.get('user') or {}  # Handle None for deleted users
                 created_at = datetime.fromisoformat(comment['created_at'].replace('Z', '+00:00')).isoformat()
                 updated_at = datetime.fromisoformat(comment['updated_at'].replace('Z', '+00:00')).isoformat()
                 
@@ -204,8 +218,8 @@ class GitHubCollector:
                     "pr_number": pr.pr_number,
                     "repository": pr.repository,
                     "organization": pr.organization,
-                    "author": user.get('login', 'unknown'),
-                    "author_type": user.get('type', 'User'),
+                    "author": user.get('login', 'deleted-user') if user else 'deleted-user',
+                    "author_type": user.get('type', 'User') if user else 'User',
                     "body": comment.get('body'),
                     "created_at": created_at,
                     "updated_at": updated_at,
@@ -220,7 +234,7 @@ class GitHubCollector:
         """Get the unique key fields for a table"""
         merge_keys = {
             "pull_requests": ["pr_number", "repository", "organization"],
-            "commits": ["sha", "repository", "organization"],
+            "commits": ["sha", "pr_number", "repository", "organization"],
             "reviews": ["review_id", "repository", "organization"],
             "review_comments": ["comment_id", "repository", "organization"],
             "issue_comments": ["comment_id", "repository", "organization"],
@@ -234,13 +248,28 @@ class GitHubCollector:
             return 0
         
         table_ref = self.bq_schema.get_table_reference(table_id)
-        logger.info(f"Upserting {len(rows)} rows into {table_ref}")
         
         # Get merge keys for this table
         merge_keys = self._get_merge_key(table_id)
         if not merge_keys:
             logger.warning(f"No merge keys defined for {table_id}, using insert")
             return self._insert_rows(table_id, rows)
+        
+        # Deduplicate rows by merge keys (MERGE requires unique source rows)
+        # Keep the last occurrence of each unique key combination
+        seen_keys = {}
+        deduplicated_rows = []
+        for row in rows:
+            # Create a key from merge key fields
+            key_tuple = tuple(row.get(key) for key in merge_keys)
+            seen_keys[key_tuple] = row
+        
+        deduplicated_rows = list(seen_keys.values())
+        
+        if len(deduplicated_rows) < len(rows):
+            logger.info(f"Deduplicated {len(rows)} rows to {len(deduplicated_rows)} rows for {table_id}")
+        
+        logger.info(f"Upserting {len(deduplicated_rows)} rows into {table_ref}")
         
         # Create a temporary table with the new data
         temp_table_id = f"{table_id}_temp_{int(datetime.now(timezone.utc).timestamp())}"
@@ -252,8 +281,8 @@ class GitHubCollector:
             temp_table = bigquery.Table(temp_table_ref, schema=source_table.schema)
             temp_table = self.bq_client.create_table(temp_table)
             
-            # Insert data into temporary table
-            errors = self.bq_client.insert_rows_json(temp_table_ref, rows)
+            # Insert deduplicated data into temporary table
+            errors = self.bq_client.insert_rows_json(temp_table_ref, deduplicated_rows)
             if errors:
                 logger.error(f"Errors inserting into temp table: {errors}")
                 self.bq_client.delete_table(temp_table_ref)
@@ -284,7 +313,7 @@ class GitHubCollector:
             query_job.result()  # Wait for completion
             
             # Get number of rows affected
-            rows_affected = query_job.num_dml_affected_rows or len(rows)
+            rows_affected = query_job.num_dml_affected_rows or len(deduplicated_rows)
             
             # Clean up temporary table
             self.bq_client.delete_table(temp_table_ref)
@@ -517,21 +546,125 @@ class GitHubCollector:
         logger.info(f"Loaded and published data from GCS: {counts}")
         return counts
     
+    def _print_dry_run_summary(self, pr_data: Dict[str, List[PullRequestData]]):
+        """Print summary of what would be collected in dry run mode"""
+        logger.info("="*80)
+        logger.info("DRY RUN SUMMARY")
+        logger.info("="*80)
+        
+        total_prs = 0
+        total_commits = 0
+        total_reviews = 0
+        total_review_comments = 0
+        total_issue_comments = 0
+        
+        for repo, prs in pr_data.items():
+            repo_commits = sum(len(pr.commits) for pr in prs if pr.commits)
+            repo_reviews = sum(len(pr.reviews) for pr in prs if pr.reviews)
+            repo_review_comments = sum(len(pr.review_comments) for pr in prs if pr.review_comments)
+            repo_issue_comments = sum(len(pr.issue_comments) for pr in prs if pr.issue_comments)
+            
+            total_prs += len(prs)
+            total_commits += repo_commits
+            total_reviews += repo_reviews
+            total_review_comments += repo_review_comments
+            total_issue_comments += repo_issue_comments
+            
+            logger.info(f"\nRepository: {repo}")
+            logger.info(f"  Pull Requests: {len(prs)}")
+            logger.info(f"  Commits: {repo_commits}")
+            logger.info(f"  Reviews: {repo_reviews}")
+            logger.info(f"  Review Comments: {repo_review_comments}")
+            logger.info(f"  Issue Comments: {repo_issue_comments}")
+            
+            # Show sample PRs
+            if prs:
+                logger.info(f"  Sample PRs:")
+                for pr in prs[:3]:  # Show first 3 PRs
+                    logger.info(f"    - #{pr.pr_number}: {pr.title[:60]}...")
+                    logger.info(f"      Author: {pr.author}, State: {pr.state}")
+                    logger.info(f"      +{pr.additions}/-{pr.deletions} lines")
+        
+        logger.info("\n" + "="*80)
+        logger.info("TOTALS")
+        logger.info("="*80)
+        logger.info(f"Repositories: {len(pr_data)}")
+        logger.info(f"Pull Requests: {total_prs}")
+        logger.info(f"Commits: {total_commits}")
+        logger.info(f"Reviews: {total_reviews}")
+        logger.info(f"Review Comments: {total_review_comments}")
+        logger.info(f"Issue Comments: {total_issue_comments}")
+        logger.info("="*80)
+        logger.info("\n⚠️  DRY RUN MODE: No data was written to GCS or BigQuery")
+        logger.info("="*80)
+    
+    def _save_partial_progress(self, checkpoint_id: str, repo_name: str, pr_numbers: List[int]):
+        """Save partial progress for a repository"""
+        self.checkpoint_mgr.update_checkpoint(
+            checkpoint_id,
+            partial_progress={repo_name: pr_numbers}
+        )
+        logger.debug(f"💾 Saved partial progress: {repo_name} - {len(pr_numbers)} PRs")
+    
+    def _persist_repo_incrementally(self, checkpoint_id: str, repo_name: str, 
+                                    pr_list: List[PullRequestData]) -> Dict[str, int]:
+        """
+        Persist a single repository's data to GCS and BigQuery incrementally
+        
+        Args:
+            checkpoint_id: Checkpoint identifier
+            repo_name: Full repository name (org/repo)
+            pr_list: List of PRs for this repository
+        
+        Returns:
+            Dictionary with counts of inserted rows per table
+        """
+        if not pr_list:
+            logger.info(f"📦 No data to persist for {repo_name}")
+            self.checkpoint_mgr.mark_repo_completed(checkpoint_id, repo_name)
+            return {}
+        
+        try:
+            logger.info(f"📦 Persisting {len(pr_list)} PRs from {repo_name} to GCS...")
+            
+            # Persist to GCS
+            pr_data = {repo_name: pr_list}
+            blob_paths = self.persist_to_gcs(pr_data, checkpoint_id)
+            logger.info(f"✅ Persisted {repo_name} to GCS")
+            
+            # Immediately publish to BigQuery
+            logger.info(f"💾 Publishing {repo_name} to BigQuery...")
+            counts = self.publish_to_bigquery(pr_data)
+            logger.info(f"✅ Published {repo_name} to BigQuery: {counts}")
+            
+            # Mark repo as completed in checkpoint
+            self.checkpoint_mgr.mark_repo_completed(checkpoint_id, repo_name)
+            logger.info(f"✅ [{repo_name}] Complete and checkpointed")
+            
+            return counts
+            
+        except Exception as e:
+            logger.error(f"❌ Error persisting {repo_name}: {e}")
+            self.checkpoint_mgr.mark_repo_failed(checkpoint_id, repo_name, str(e))
+            return {}
+    
     def collect_and_publish(self,
                            since: Optional[datetime] = None,
                            until: Optional[datetime] = None,
                            repo_filter: Optional[List[str]] = None,
-                           collection_id: Optional[str] = None,
-                           resume: bool = False) -> Dict[str, int]:
+                           checkpoint_id: Optional[str] = None,
+                           resume: bool = False,
+                           filter_by_created: bool = False) -> Dict[str, int]:
         """
         Collect data from GitHub and publish to BigQuery (optionally via GCS)
         
         Args:
-            since: Only collect data updated after this date
-            until: Only collect data updated before this date
+            since: Only collect data updated/created after this date
+            until: Only collect data updated/created before this date
             repo_filter: Optional list of repository names to collect
-            collection_id: Optional collection identifier for tracking
+            checkpoint_id: Optional checkpoint identifier (UUID)
             resume: Whether to resume from a checkpoint
+            filter_by_created: If True, filter by created_at instead of updated_at
         
         Returns:
             Dictionary with counts of inserted rows per table
@@ -539,54 +672,202 @@ class GitHubCollector:
         logger.info(f"Starting collection for organization: {self.config.github_org}")
         logger.info(f"Date range: {since} to {until}")
         
-        if collection_id is None:
-            collection_id = datetime.now(timezone.utc).isoformat()
+        if self.config.dry_run:
+            logger.warning("🔍 DRY RUN MODE ENABLED - No data will be written to GCS or BigQuery")
         
-        # Check for resume
+        # Handle checkpoint
+        if resume and checkpoint_id:
+            # Resume from specified checkpoint
+            logger.info(f"♻️  Attempting to resume from checkpoint: {checkpoint_id}")
+        elif resume:
+            # Try to resume from active checkpoint
+            checkpoint_id = self.checkpoint_mgr.get_active_checkpoint()
+            if checkpoint_id:
+                logger.info(f"♻️  Found active checkpoint: {checkpoint_id}")
+            else:
+                logger.info("No active checkpoint found, starting fresh")
+                resume = False
+        
+        if not checkpoint_id and not self.config.dry_run:
+            # Create new checkpoint
+            repos_list = repo_filter if repo_filter else []
+            checkpoint_id = self.checkpoint_mgr.create_checkpoint(
+                repos_list,
+                {
+                    'since': since.isoformat() if since else None,
+                    'until': until.isoformat() if until else None
+                }
+            )
+        
+        logger.info(f"📋 Checkpoint ID: {checkpoint_id}")
+        
+        # Load completed repos if resuming
         completed_repos = set()
-        if resume and self.storage:
-            checkpoint = self.storage.read_checkpoint(self.config.github_org, collection_id)
-            if checkpoint:
-                completed_repos = set(checkpoint.get('data', {}).get('completed_repos', []))
-                logger.info(f"Resuming collection. Already completed: {len(completed_repos)} repos")
+        if resume and checkpoint_id and not self.config.dry_run:
+            completed_repos = self.checkpoint_mgr.get_completed_repos(checkpoint_id)
+            if completed_repos:
+                logger.info(f"♻️  Resuming - skipping {len(completed_repos)} completed repos: {list(completed_repos)}")
         
-        # Fetch data from GitHub
-        pr_data = self.fetcher.fetch_organization_prs(
-            self.config.github_org,
-            since=since,
-            until=until,
-            parallel=True,
-            repo_filter=repo_filter
-        )
-        
-        # Filter out already completed repos if resuming
-        if completed_repos:
-            pr_data = {repo: prs for repo, prs in pr_data.items() if repo not in completed_repos}
-            logger.info(f"After filtering completed repos: {len(pr_data)} repos remaining")
-        
-        # Persist to GCS if enabled
-        if self.config.persist_to_gcs and self.storage:
-            logger.info("Persisting data to GCS first")
-            blob_paths = self.persist_to_gcs(pr_data, collection_id)
-            
-            # Write checkpoint after persisting
-            checkpoint_data = {
-                "completed_repos": list(pr_data.keys()),
-                "collection_id": collection_id,
-                "since": since.isoformat() if since else None,
-                "until": until.isoformat() if until else None,
-                "blob_paths": blob_paths
-            }
-            self.storage.write_checkpoint(self.config.github_org, collection_id, checkpoint_data)
-            
-            # Now load from GCS and publish to BigQuery
-            logger.info("Loading from GCS and publishing to BigQuery")
-            counts = self.load_from_gcs_and_publish()
+        # Fetch data from GitHub WITH incremental persistence callback
+        if self.config.persist_to_gcs and self.storage and not self.config.dry_run:
+            # Use incremental persistence
+            return self._collect_with_incremental_persistence(
+                since, until, repo_filter, checkpoint_id, completed_repos, filter_by_created
+            )
         else:
+            # Original behavior: fetch all then persist
+            pr_data = self.fetcher.fetch_organization_prs(
+                self.config.github_org,
+                since=since,
+                until=until,
+                parallel=True,
+                repo_filter=repo_filter,
+                filter_by_created=filter_by_created
+            )
+            
+            # Filter out already completed repos if resuming
+            if completed_repos:
+                pr_data = {repo: prs for repo, prs in pr_data.items() if repo not in completed_repos}
+                logger.info(f"After filtering completed repos: {len(pr_data)} repos remaining")
+            
+            # DRY RUN: Just show summary and return
+            if self.config.dry_run:
+                self._print_dry_run_summary(pr_data)
+                # Return estimated counts
+                all_prs = [pr for prs in pr_data.values() for pr in prs]
+                return {
+                    'pull_requests': len(all_prs),
+                    'commits': sum(len(pr.commits) for pr in all_prs if pr.commits),
+                    'reviews': sum(len(pr.reviews) for pr in all_prs if pr.reviews),
+                    'review_comments': sum(len(pr.review_comments) for pr in all_prs if pr.review_comments),
+                    'issue_comments': sum(len(pr.issue_comments) for pr in all_prs if pr.issue_comments),
+                }
+            
             # Direct publish to BigQuery (old behavior)
             counts = self.publish_to_bigquery(pr_data)
+            return counts
+    
+    def _collect_with_incremental_persistence(self, since, until, repo_filter, 
+                                             checkpoint_id, completed_repos, filter_by_created=False):
+        """Collect data with incremental persistence per repository"""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
         
-        return counts
+        logger.info("🔄 Using INCREMENTAL persistence mode - data saved as each repo completes")
+        
+        # Parse repos to fetch
+        repos_to_fetch = []
+        if repo_filter:
+            for repo_ref in repo_filter:
+                owner, repo = self.fetcher.parse_repo_reference(repo_ref)
+                if owner is None:
+                    owner = self.config.github_org
+                full_name = f"{owner}/{repo}"
+                if full_name not in completed_repos:
+                    repos_to_fetch.append({'owner': owner, 'name': repo, 'full_name': full_name})
+                else:
+                    logger.info(f"⏭️  Skipping completed repo: {full_name}")
+        else:
+            repos = self.fetcher.fetch_organization_repos(self.config.github_org)
+            repos_to_fetch = [
+                {'owner': self.config.github_org, 'name': r['name'], 
+                 'full_name': f"{self.config.github_org}/{r['name']}"} 
+                for r in repos
+                if f"{self.config.github_org}/{r['name']}" not in completed_repos
+            ]
+        
+        if not repos_to_fetch:
+            logger.info("✅ All repositories already completed!")
+            return {}
+        
+        logger.info(f"📊 Fetching and persisting {len(repos_to_fetch)} repositories incrementally")
+        
+        # Aggregate counts
+        total_counts = {
+            'pull_requests': 0,
+            'commits': 0,
+            'reviews': 0,
+            'review_comments': 0,
+            'issue_comments': 0
+        }
+        
+        # Process repos in parallel, persisting each one immediately
+        num_workers = min(self.config.max_workers, len(repos_to_fetch))
+        with ThreadPoolExecutor(max_workers=num_workers) as executor:
+            future_to_repo = {}
+            
+            for repo in repos_to_fetch:
+                repo_full_name = repo['full_name']
+                
+                # Check for partial progress
+                skip_pr_numbers = self.checkpoint_mgr.get_partial_progress(checkpoint_id, repo_full_name)
+                
+                # Create checkpoint callback for this repo
+                def make_checkpoint_callback(repo_name, ckpt_id):
+                    def callback(pr_numbers):
+                        self._save_partial_progress(ckpt_id, repo_name, pr_numbers)
+                    return callback
+                
+                # Create batch write callback for incremental BigQuery writes
+                def make_batch_write_callback(repo_name, ckpt_id):
+                    def callback(pr_batch):
+                        logger.info(f"  📊 [{repo_name}] Writing batch of {len(pr_batch)} PRs to GCS + BigQuery")
+                        # Write to GCS
+                        pr_data = {repo_name: pr_batch}
+                        self.persist_to_gcs(pr_data, ckpt_id)
+                        # Write to BigQuery
+                        self.publish_to_bigquery(pr_data)
+                    return callback
+                
+                future = executor.submit(
+                    self.fetcher.fetch_repository_prs,
+                    repo['owner'],
+                    repo['name'],
+                    since,
+                    until,
+                    parallel=True,
+                    skip_pr_numbers=skip_pr_numbers if skip_pr_numbers else None,
+                    checkpoint_callback=make_checkpoint_callback(repo_full_name, checkpoint_id),
+                    batch_write_callback=make_batch_write_callback(repo_full_name, checkpoint_id),
+                    batch_size=self.config.incremental_batch_size,
+                    filter_by_created=filter_by_created
+                )
+                future_to_repo[future] = repo
+            
+            completed = len(completed_repos)
+            total = len(repos_to_fetch) + completed
+            
+            for future in as_completed(future_to_repo):
+                repo = future_to_repo[future]
+                repo_full_name = repo['full_name']
+                completed += 1
+                
+                try:
+                    prs = future.result()
+                    logger.info(f"✅ [{completed}/{total}] Completed {repo_full_name} - {len(prs)} PRs total (written in batches)")
+                    
+                    # Mark repo as completed in checkpoint (data already written in batches)
+                    self.checkpoint_mgr.mark_repo_completed(checkpoint_id, repo_full_name)
+                    
+                    # Estimate counts (actual counts already written incrementally)
+                    repo_counts = {
+                        'pull_requests': len(prs),
+                        'commits': sum(len(pr.commits) for pr in prs if pr.commits),
+                        'reviews': sum(len(pr.reviews) for pr in prs if pr.reviews),
+                        'review_comments': sum(len(pr.review_comments) for pr in prs if pr.review_comments),
+                        'issue_comments': sum(len(pr.issue_comments) for pr in prs if pr.issue_comments),
+                    }
+                    
+                    # Aggregate counts
+                    for key in total_counts:
+                        total_counts[key] += repo_counts.get(key, 0)
+                    
+                except Exception as e:
+                    logger.error(f"❌ [{completed}/{total}] Error processing {repo_full_name}: {e}", 
+                               exc_info=True)
+                    self.checkpoint_mgr.mark_repo_failed(checkpoint_id, repo_full_name, str(e))
+        
+        logger.info(f"🎉 Collection complete! Total: {total_counts}")
+        return total_counts
     
     def backfill(self, days: int = 180, repo_filter: Optional[List[str]] = None) -> Dict[str, int]:
         """
@@ -623,4 +904,116 @@ class GitHubCollector:
         since = until - timedelta(hours=hours)
         
         return self.collect_and_publish(since=since, until=until, repo_filter=repo_filter)
+    
+    def reingest_from_cache(self, 
+                           since: Optional[datetime] = None,
+                           until: Optional[datetime] = None,
+                           repo_filter: Optional[List[str]] = None,
+                           filter_by_created: bool = True) -> Dict[str, int]:
+        """
+        Load cached PRs, filter by date, and re-ingest into BigQuery
+        
+        This is useful when you want to re-filter cached data by created_at
+        instead of updated_at without re-fetching from GitHub API.
+        
+        Args:
+            since: Filter PRs created/updated after this date
+            until: Filter PRs created/updated before this date
+            repo_filter: Optional list of repository references to process
+            filter_by_created: If True, filter by created_at, else by updated_at
+        
+        Returns:
+            Dictionary with counts of inserted rows per table
+        """
+        logger.info("🔄 Re-ingesting from cache")
+        logger.info(f"Filtering by {'created_at' if filter_by_created else 'updated_at'}")
+        if since:
+            logger.info(f"Since: {since}")
+        if until:
+            logger.info(f"Until: {until}")
+        
+        # Parse repos to process
+        repos_to_process = []
+        if repo_filter:
+            for repo_ref in repo_filter:
+                owner, repo = self.fetcher.parse_repo_reference(repo_ref)
+                if owner is None:
+                    owner = self.config.github_org
+                repos_to_process.append({'owner': owner, 'name': repo, 'full_name': f"{owner}/{repo}"})
+        else:
+            # Get all repos that have cache
+            cache_dir = Path(".pr_cache")
+            if cache_dir.exists():
+                for owner_dir in cache_dir.iterdir():
+                    if owner_dir.is_dir():
+                        for repo_dir in owner_dir.iterdir():
+                            if repo_dir.is_dir() and any(repo_dir.glob("pr_*.json")):
+                                repos_to_process.append({
+                                    'owner': owner_dir.name,
+                                    'name': repo_dir.name,
+                                    'full_name': f"{owner_dir.name}/{repo_dir.name}"
+                                })
+        
+        if not repos_to_process:
+            logger.warning("No cached repositories found")
+            return {}
+        
+        logger.info(f"Processing {len(repos_to_process)} repositories from cache")
+        
+        all_pr_data = {}
+        
+        for repo in repos_to_process:
+            owner = repo['owner']
+            repo_name = repo['name']
+            repo_full_name = repo['full_name']
+            
+            # Load all cached PRs for this repo
+            if not self.fetcher.pr_cache:
+                logger.warning("PR cache is disabled. Cannot re-ingest from cache.")
+                return {}
+            
+            cached_prs = self.fetcher.pr_cache.load_all_cached_prs(owner, repo_name)
+            
+            if not cached_prs:
+                logger.info(f"⏭️  No cached PRs found for {repo_full_name}")
+                continue
+            
+            # Convert to PullRequestData and filter by date
+            pr_data_list = []
+            for pr_dict in cached_prs:
+                try:
+                    pr_data = self.fetcher._pr_dict_to_data(pr_dict, owner, repo_name)
+                    
+                    # Filter by date
+                    if filter_by_created:
+                        pr_date = pr_data.created_at
+                    else:
+                        pr_date = pr_data.updated_at
+                    
+                    if since and pr_date < since:
+                        continue
+                    if until and pr_date > until:
+                        continue
+                    
+                    pr_data_list.append(pr_data)
+                except Exception as e:
+                    logger.warning(f"Failed to process cached PR: {e}")
+                    continue
+            
+            if pr_data_list:
+                all_pr_data[repo_full_name] = pr_data_list
+                logger.info(f"✅ Filtered {len(pr_data_list)}/{len(cached_prs)} PRs from cache for {repo_full_name}")
+            else:
+                logger.info(f"⏭️  No PRs matched date filter for {repo_full_name}")
+        
+        if not all_pr_data:
+            logger.warning("No PRs matched the date filters")
+            return {}
+        
+        # Publish to BigQuery
+        logger.info("💾 Publishing filtered PRs to BigQuery...")
+        counts = self.publish_to_bigquery(all_pr_data)
+        logger.info(f"✅ Re-ingestion complete! Published: {counts}")
+        
+        return counts
 
