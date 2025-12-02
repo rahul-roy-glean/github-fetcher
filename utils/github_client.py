@@ -21,6 +21,8 @@ class RateLimiter:
         self.window_start = time.time()
         self.remaining = None
         self.reset_time = None
+        self.last_log_time = 0
+        self.log_interval = 30  # Log rate limit status every 30 seconds
     
     def wait_if_needed(self):
         """Wait if we're approaching rate limits"""
@@ -55,6 +57,20 @@ class RateLimiter:
         try:
             self.remaining = int(headers.get('X-RateLimit-Remaining', 5000))
             self.reset_time = int(headers.get('X-RateLimit-Reset', 0))
+            
+            # Periodically log rate limit status
+            current_time = time.time()
+            if current_time - self.last_log_time >= self.log_interval:
+                if self.reset_time:
+                    time_until_reset = max(0, self.reset_time - current_time)
+                    minutes_until_reset = int(time_until_reset / 60)
+                    logger.info(
+                        f"⏱️  Rate Limit Status: {self.remaining} requests remaining "
+                        f"(resets in {minutes_until_reset}m)"
+                    )
+                else:
+                    logger.info(f"⏱️  Rate Limit Status: {self.remaining} requests remaining")
+                self.last_log_time = current_time
         except (ValueError, TypeError):
             pass
         
@@ -69,7 +85,7 @@ class GitHubClient:
         self.base_url = "https://api.github.com"
         self.rate_limiter = RateLimiter(max_requests_per_hour)
         
-        # Setup session with retry logic
+        # Setup session with retry logic and larger connection pool
         self.session = requests.Session()
         retry_strategy = Retry(
             total=5,
@@ -77,7 +93,12 @@ class GitHubClient:
             status_forcelist=[429, 500, 502, 503, 504],
             allowed_methods=["GET", "POST"]
         )
-        adapter = HTTPAdapter(max_retries=retry_strategy)
+        # Increase connection pool size for parallel operations
+        adapter = HTTPAdapter(
+            max_retries=retry_strategy,
+            pool_connections=50,  # Number of connection pools to cache
+            pool_maxsize=50       # Max number of connections in each pool
+        )
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
         
@@ -146,37 +167,195 @@ class GitHubClient:
         logger.info(f"Fetching repositories for organization: {org}")
         return self.get_paginated(f"/orgs/{org}/repos", params={"type": "all"})
     
+    def _fetch_page(self, endpoint: str, page: int, params: Dict) -> tuple[List[Dict], bool]:
+        """Fetch a single page and return (data, has_next)"""
+        params['page'] = page
+        response = self._make_request("GET", endpoint, params=params)
+        prs = response.json()
+        has_next = 'Link' in response.headers and 'rel="next"' in response.headers['Link']
+        return prs, has_next
+    
+    def _find_start_page_binary(self, endpoint: str, params: Dict, until: datetime, 
+                                filter_by_created: bool = False) -> int:
+        """
+        Use binary search to find the first page with PRs <= until date
+        Returns the page number where PRs start being <= until
+        
+        Args:
+            endpoint: API endpoint
+            params: Request parameters
+            until: Date threshold
+            filter_by_created: If True, compare using created_at instead of updated_at
+        """
+        # Quick check: is page 1 already in range?
+        prs, has_next = self._fetch_page(endpoint, page=1, params=params)
+        if not prs:
+            return 1
+        
+        # Use created_at or updated_at based on filter_by_created
+        if filter_by_created:
+            newest_pr_date = datetime.fromisoformat(prs[0]['created_at'].replace('Z', '+00:00'))
+        else:
+            newest_pr_date = datetime.fromisoformat(prs[0]['updated_at'].replace('Z', '+00:00'))
+        
+        if newest_pr_date <= until:
+            logger.debug(f"Page 1 already in range (newest PR: {newest_pr_date.date()})")
+            return 1
+        
+        # Phase 1: Exponential search to find upper bound (where PRs are in range)
+        low = 1
+        high = 2
+        
+        logger.debug(f"🔍 Finding upper bound with exponential search...")
+        while high <= 1000:  # Reasonable cap
+            prs, has_next = self._fetch_page(endpoint, high, params)
+            
+            if not prs or not has_next:
+                # Reached end of pages
+                break
+            
+            # Use created_at or updated_at based on filter_by_created
+            if filter_by_created:
+                newest_pr_date = datetime.fromisoformat(prs[0]['created_at'].replace('Z', '+00:00'))
+            else:
+                newest_pr_date = datetime.fromisoformat(prs[0]['updated_at'].replace('Z', '+00:00'))
+            
+            if newest_pr_date <= until:
+                # Found upper bound - PRs at this page are in range
+                break
+            
+            # Double the search space: 2, 4, 8, 16, 32, 64, 128, 256, 512
+            low = high
+            high = high * 2
+        
+        logger.debug(f"🔍 Bounds found: low={low} (too new), high={high} (in range)")
+        
+        # Phase 2: Binary search between low and high to find exact start page
+        logger.debug(f"🔍 Binary search between pages {low} and {high}...")
+        
+        while low < high:
+            mid = (low + high) // 2
+            
+            prs, has_next = self._fetch_page(endpoint, mid, params)
+            
+            if not prs:
+                high = mid - 1
+                continue
+            
+            # Use created_at or updated_at based on filter_by_created
+            if filter_by_created:
+                newest_pr_date = datetime.fromisoformat(prs[0]['created_at'].replace('Z', '+00:00'))
+            else:
+                newest_pr_date = datetime.fromisoformat(prs[0]['updated_at'].replace('Z', '+00:00'))
+            
+            if newest_pr_date > until:
+                # PRs at mid are still too new, search higher pages
+                low = mid + 1
+            else:
+                # PRs at mid are in range, but maybe we can find an earlier page
+                high = mid
+        
+        result_page = low
+        logger.debug(f"🎯 Binary search complete: Starting from page {result_page}")
+        
+        return result_page
+    
     def get_pull_requests(self, owner: str, repo: str, 
                          state: str = "all",
                          since: Optional[datetime] = None,
-                         until: Optional[datetime] = None) -> List[Dict[str, Any]]:
-        """Get pull requests for a repository"""
-        logger.info(f"Fetching PRs for {owner}/{repo} (state={state})")
+                         until: Optional[datetime] = None,
+                         filter_by_created: bool = False) -> List[Dict[str, Any]]:
+        """
+        Get pull requests for a repository with optimized date filtering
+        
+        Args:
+            owner: Repository owner
+            repo: Repository name
+            state: PR state filter (all, open, closed)
+            since: Only fetch PRs after this date
+            until: Only fetch PRs before this date
+            filter_by_created: If True, filter by created_at instead of updated_at
+        
+        Returns:
+            List of PR dictionaries
+        """
+        logger.info(f"Fetching PRs for {owner}/{repo} (state={state}, filter_by={'created_at' if filter_by_created else 'updated_at'})")
         
         params = {
             "state": state,
-            "sort": "updated",
+            "sort": "created" if filter_by_created else "updated",
             "direction": "desc",
+            "per_page": 100
         }
         
-        prs = self.get_paginated(f"/repos/{owner}/{repo}/pulls", params=params)
+        filtered_prs = []
         
-        # Filter by date if specified
+        # If we have date filters, use smart pagination
         if since or until:
-            filtered_prs = []
-            for pr in prs:
-                updated_at = datetime.fromisoformat(pr['updated_at'].replace('Z', '+00:00'))
-                
-                if since and updated_at < since:
-                    continue
-                if until and updated_at > until:
-                    continue
-                
-                filtered_prs.append(pr)
+            # Find start page if we have an until date (skip pages with only new PRs)
+            start_page = 1
+            if until:
+                start_page = self._find_start_page_binary(
+                    f"/repos/{owner}/{repo}/pulls", 
+                    params.copy(), 
+                    until,
+                    filter_by_created=filter_by_created
+                )
+                if start_page > 1:
+                    date_field = "created" if filter_by_created else "updated"
+                    logger.info(f"📍 Binary search: Starting from page {start_page} (skipped ~{(start_page-1)*100} PRs > {until.date()})")
             
-            return filtered_prs
+            page = start_page
+            total_fetched = 0
+            pages_fetched = 0
+            
+            while True:
+                prs, has_next = self._fetch_page(f"/repos/{owner}/{repo}/pulls", page, params)
+                
+                if not prs:
+                    break
+                
+                total_fetched += len(prs)
+                pages_fetched += 1
+                stop_pagination = False
+                
+                for pr in prs:
+                    # Use created_at or updated_at based on filter_by_created
+                    if filter_by_created:
+                        pr_date = datetime.fromisoformat(pr['created_at'].replace('Z', '+00:00'))
+                    else:
+                        pr_date = datetime.fromisoformat(pr['updated_at'].replace('Z', '+00:00'))
+                    
+                    # Skip if too new (shouldn't happen if exponential search worked)
+                    if until and pr_date > until:
+                        continue
+                    
+                    # Stop if too old (before since)
+                    if since and pr_date < since:
+                        stop_pagination = True
+                        break
+                    
+                    filtered_prs.append(pr)
+                
+                # Early stop if reached old PRs
+                if stop_pagination:
+                    date_field = "created" if filter_by_created else "updated"
+                    logger.info(f"⏸️  Stopped at page {page}: Reached PRs older than {since.date()} (by {date_field}_at)")
+                    break
+                
+                if not has_next:
+                    break
+                
+                page += 1
+                if pages_fetched % 10 == 0:
+                    logger.debug(f"Fetched {pages_fetched} pages, {len(filtered_prs)} PRs in range so far...")
+            
+            logger.info(f"✅ Fetched {pages_fetched} pages ({total_fetched} PRs): {len(filtered_prs)} in date range")
+        else:
+            # No date filter, fetch all
+            filtered_prs = self.get_paginated(f"/repos/{owner}/{repo}/pulls", params=params)
         
-        return prs
+        return filtered_prs
     
     def get_pr_commits(self, owner: str, repo: str, pr_number: int) -> List[Dict[str, Any]]:
         """Get commits for a pull request"""
